@@ -1,5 +1,9 @@
-name: CAT-03 — recensement public intégral
+name: CAT-03 — collecte et contrôle qualité hebdomadaires
 on:
+  schedule:
+    - cron: '17 6 * * 1'
+      timezone: Europe/Paris
+  workflow_dispatch:
   push:
     branches:
       - cat03/public-census-20261218
@@ -14,11 +18,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Vérifier exhaustivité, révision et intégrité (aucun fichier publié)
+      - name: Recensement intégral et contrôle qualité agrégé (aucun fichier brut publié)
         shell: bash
         run: |
           python3 - <<'PY'
           import gzip
+          import os
+          import unicodedata
+          from collections import Counter
           import io
           import hashlib
           import json
@@ -87,6 +94,75 @@ jobs:
           ids = [str(row.get("id")) for row in rows if row.get("id") is not None and str(row.get("id")).strip()]
           if before != after:
               raise RuntimeError("source modifiée pendant la collecte ; relance nécessaire")
+          # Contrôle technique sur chaque fiche, jamais une décision éditoriale.
+          # Les anomalies sont comptées sans supprimer les événements.
+          now = datetime.now(timezone.utc)
+          def present(value):
+              if value is None:
+                  return False
+              if isinstance(value, str):
+                  return bool(value.strip())
+              if isinstance(value, (list, dict)):
+                  return bool(value)
+              return True
+
+          def parse_date(value):
+              if not isinstance(value, str) or not value.strip():
+                  return None
+              try:
+                  parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                  return parsed.astimezone(timezone.utc) if parsed.tzinfo else None
+              except (ValueError, OverflowError):
+                  return None
+
+          def normalize_text(value):
+              return " ".join(unicodedata.normalize("NFKC", value).casefold().split()) if isinstance(value, str) else ""
+
+          fields = ("title", "date_start", "date_end", "address_city", "price_type", "tags")
+          missing = {field: 0 for field in fields}
+          quality = {
+              "checked_rows": 0,
+              "invalid_start_nonempty": 0,
+              "invalid_end_nonempty": 0,
+              "end_before_start": 0,
+              "past_end_date_rows": 0,
+              "future_or_current_dated_rows": 0,
+              "unknown_or_incoherent_period_rows": 0,
+              "rows_needing_core_review": 0
+          }
+          fingerprints = Counter()
+          for row in rows:
+              quality["checked_rows"] += 1
+              for field in fields:
+                  if not present(row.get(field)):
+                      missing[field] += 1
+              start = parse_date(row.get("date_start"))
+              end = parse_date(row.get("date_end"))
+              bad_start = present(row.get("date_start")) and start is None
+              bad_end = present(row.get("date_end")) and end is None
+              inverted = start is not None and end is not None and end < start
+              quality["invalid_start_nonempty"] += int(bad_start)
+              quality["invalid_end_nonempty"] += int(bad_end)
+              quality["end_before_start"] += int(inverted)
+              if start is None or end is None or inverted:
+                  quality["unknown_or_incoherent_period_rows"] += 1
+              elif end < now:
+                  quality["past_end_date_rows"] += 1
+              else:
+                  quality["future_or_current_dated_rows"] += 1
+              title = normalize_text(row.get("title"))
+              city = normalize_text(row.get("address_city"))
+              if not title or not city or start is None or end is None or inverted:
+                  quality["rows_needing_core_review"] += 1
+              if title and city and start is not None:
+                  fingerprints[(title, start.isoformat(), city)] += 1
+
+          quality["missing_fields"] = missing
+          quality["candidate_duplicate_groups_same_title_start_city"] = sum(n > 1 for n in fingerprints.values())
+          quality["candidate_duplicate_rows_same_title_start_city"] = sum(n for n in fingerprints.values() if n > 1)
+          quality["qualification_scope"] = "technical indicators only; no event removed, published or accepted into ECHO"
+          if quality["checked_rows"] != len(rows):
+              raise RuntimeError("contrôle qualité incomplet")
           result = {
               "source": base,
               "collected_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -103,9 +179,16 @@ jobs:
               "bytes": len(raw),
               "complete_current_api": len(rows) == before[0] == len(ids) == len(set(ids)),
               "complete": len(rows) == before[0] == before[3] == len(ids) == len(set(ids)),
-              "publication": "none — aggregate census only"
+              "quality": quality,
+              "publication": "none — aggregate census and quality report only"
           }
-          print(json.dumps(result, indent=2, ensure_ascii=False))
+          report = json.dumps(result, indent=2, ensure_ascii=False)
+          print(report)
+          # Only aggregate counts, provenance and hash enter the public summary.
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## CAT-03 — Rapport de collecte et de contrôle qualité\n\n")
+              summary.write("Contrôles techniques sur toutes les fiches ; aucun verdict éditorial ni publication.\n\n")
+              summary.write("```json\n" + report + "\n```\n")
           if not result["complete"]:
               raise SystemExit("Recensement non exhaustif : aucune preuve de couverture")
           PY
