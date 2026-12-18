@@ -56,16 +56,27 @@ jobs:
               if meta.get("dataset_id") != "que-faire-a-paris-":
                   raise RuntimeError("identifiant de jeu inattendu")
               defaults = meta.get("metas", {}).get("default", {})
-              count = json.loads(get(base + "/records?limit=1&select=id")).get("total_count")
-              if type(count) is not int or count < 0 or count != defaults.get("records_count"):
-                  raise RuntimeError("effectif non confirmé")
+              def as_count(value):
+                  if type(value) is int and value >= 0:
+                      return value
+                  if isinstance(value, str) and value.isascii() and value.isdecimal():
+                      return int(value)
+                  return None
+              count = as_count(json.loads(get(base + "/records?limit=1&select=id")).get("total_count"))
+              published_count = as_count(defaults.get("records_count", meta.get("records_count")))
+              aggregate = json.loads(get(base + "/records?select=count%28%2A%29%20as%20n&limit=1"))
+              results = aggregate.get("results", [])
+              sql_count = as_count(results[0].get("n")) if len(results) == 1 and isinstance(results[0], dict) else None
+              print(json.dumps({"api_total_count": count, "independent_count": sql_count, "metadata_count": published_count}, ensure_ascii=False))
+              if count is None or sql_count is None or count != sql_count:
+                  raise RuntimeError("effectif indépendant non confirmé")
               date = defaults.get("data_processed")
               license = defaults.get("license")
               if not isinstance(date, str) or not date:
                   raise RuntimeError("révision absente")
               if not isinstance(license, str) or not ("odbl" in license.lower() or "open database license" in license.lower()):
                   raise RuntimeError("licence non confirmée")
-              return count, date, license
+              return count, date, license, published_count
 
           before = revision()
           raw = get(base + "/exports/json?limit=-1")
@@ -82,13 +93,16 @@ jobs:
               "data_processed": before[1],
               "license": before[2],
               "official_total": before[0],
+              "metadata_count": before[3],
+              "metadata_count_matches": before[3] == before[0],
               "retrieved_rows": len(rows),
               "unique_ids": len(set(ids)),
               "missing_ids": len(rows) - len(ids),
               "duplicate_ids": len(ids) - len(set(ids)),
               "sha256_raw": hashlib.sha256(raw).hexdigest(),
               "bytes": len(raw),
-              "complete": len(rows) == before[0] == len(ids) == len(set(ids)),
+              "complete_current_api": len(rows) == before[0] == len(ids) == len(set(ids)),
+              "complete": len(rows) == before[0] == before[3] == len(ids) == len(set(ids)),
               "publication": "none — aggregate census only"
           }
           print(json.dumps(result, indent=2, ensure_ascii=False))
