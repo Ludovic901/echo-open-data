@@ -1,0 +1,89 @@
+name: CAT-03 — recensement public intégral
+on:
+  push:
+    branches:
+      - cat03/public-census-20261218
+    paths:
+      - .github/workflows/cat03-public-census.yml
+permissions: {}
+concurrency:
+  group: cat03-public-census
+  cancel-in-progress: false
+jobs:
+  census:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Vérifier exhaustivité, révision et intégrité (aucun fichier publié)
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import urllib.request
+          from datetime import datetime, timezone
+
+          base = "https://opendata.paris.fr/api/explore/v2.1/catalog/datasets/que-faire-a-paris-"
+          maximum_bytes = 128 * 1024 * 1024
+
+          class RejectRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise RuntimeError("redirection inattendue")
+
+          opener = urllib.request.build_opener(RejectRedirect())
+
+          def get(url):
+              request = urllib.request.Request(url, headers={
+                  "Accept": "application/json",
+                  "User-Agent": "ECHO-CAT03-public-census/1.0"
+              })
+              with opener.open(request, timeout=100) as response:
+                  data = response.read(maximum_bytes + 1)
+              if len(data) > maximum_bytes:
+                  raise RuntimeError("limite technique dépassée ; aucune troncature acceptée")
+              return data
+
+          def revision():
+              meta = json.loads(get(base))
+              if meta.get("dataset_id") != "que-faire-a-paris-":
+                  raise RuntimeError("identifiant de jeu inattendu")
+              defaults = meta.get("metas", {}).get("default", {})
+              count = json.loads(get(base + "/records?limit=1&select=id")).get("total_count")
+              if type(count) is not int or count < 0 or count != defaults.get("records_count"):
+                  raise RuntimeError("effectif non confirmé")
+              date = defaults.get("data_processed")
+              license = defaults.get("license")
+              if not isinstance(date, str) or not date:
+                  raise RuntimeError("révision absente")
+              if not isinstance(license, str) or not ("odbl" in license.lower() or "open database license" in license.lower()):
+                  raise RuntimeError("licence non confirmée")
+              return count, date, license
+
+          before = revision()
+          raw = get(base + "/exports/json?limit=-1")
+          rows = json.loads(raw)
+          if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+              raise RuntimeError("export invalide")
+          after = revision()
+          ids = [str(row.get("id")) for row in rows if row.get("id") is not None and str(row.get("id")).strip()]
+          if before != after:
+              raise RuntimeError("source modifiée pendant la collecte ; relance nécessaire")
+          result = {
+              "source": base,
+              "collected_at_utc": datetime.now(timezone.utc).isoformat(),
+              "data_processed": before[1],
+              "license": before[2],
+              "official_total": before[0],
+              "retrieved_rows": len(rows),
+              "unique_ids": len(set(ids)),
+              "missing_ids": len(rows) - len(ids),
+              "duplicate_ids": len(ids) - len(set(ids)),
+              "sha256_raw": hashlib.sha256(raw).hexdigest(),
+              "bytes": len(raw),
+              "complete": len(rows) == before[0] == len(ids) == len(set(ids)),
+              "publication": "none — aggregate census only"
+          }
+          print(json.dumps(result, indent=2, ensure_ascii=False))
+          if not result["complete"]:
+              raise SystemExit("Recensement non exhaustif : aucune preuve de couverture")
+          PY
