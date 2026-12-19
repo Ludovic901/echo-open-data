@@ -118,7 +118,10 @@ jobs:
           def normalize_text(value):
               return " ".join(unicodedata.normalize("NFKC", value).casefold().split()) if isinstance(value, str) else ""
 
-          fields = ("title", "date_start", "date_end", "address_city", "price_type", "tags")
+          fields = ("title", "date_start", "date_end", "address_city", "price_type", "qfap_tags")
+          absent_fields = [field for field in fields if rows and not any(field in row for row in rows)]
+          if absent_fields:
+              raise RuntimeError("champs absents de l’export (mapping à vérifier) : " + ", ".join(absent_fields))
           missing = {field: 0 for field in fields}
           quality = {
               "checked_rows": 0,
